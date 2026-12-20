@@ -96,6 +96,17 @@ impl Q4<'_> {
     /// sums[i][k][l] += output 4g + k of row 4(q + i) + l, for the N quads of rows from q.
     #[cfg(not(all(target_arch = "wasm32", target_feature = "relaxed-simd")))]
     fn tile<const N: usize>(&self, x: &Rounded, q: usize, g: usize, sums: &mut [[[f32; 4]; 4]; QUADS]) {
+        // aarch64-apple-ios assumes no dot product (the A12 that iOS 17 still runs on has none), so it is asked for at run
+        // time; the check is one load of a cached flag.
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            return unsafe { self.tile_dot::<N>(x, q, g, sums) };
+        }
+        self.tile_scalar::<N>(x, q, g, sums)
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "relaxed-simd")))]
+    fn tile_scalar<const N: usize>(&self, x: &Rounded, q: usize, g: usize, sums: &mut [[[f32; 4]; 4]; QUADS]) {
         let w = self.outputs_of(g);
         for (i, sums) in sums[..N].iter_mut().enumerate() {
             for b in 0..self.blocks {
@@ -118,6 +129,61 @@ impl Q4<'_> {
                         *sum += x.scale[s + l] * scale * p as f32;
                         *sum += minimum * x.sum[s + l];
                     }
+                }
+            }
+        }
+    }
+
+    /// `tile` with SDOT, which adds four products of 8-bit integers into each 32-bit lane as the relaxed SIMD dot product
+    /// does, and the float32 operations of `tile_scalar` in its order, multiplications and additions kept apart.
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon,dotprod")]
+    unsafe fn tile_dot<const N: usize>(&self, x: &Rounded, q: usize, g: usize, sums: &mut [[[f32; 4]; 4]; QUADS]) {
+        unsafe {
+            use core::arch::aarch64::*;
+            let w = self.outputs_of(g);
+            let groups = self.inputs / 4;
+            assert!(x.values.len() >= (q + N) * groups * 16 && x.scale.len() >= (q + N) * self.blocks * 4);
+            let mut acc: [[float32x4_t; 4]; N] = std::array::from_fn(|i| std::array::from_fn(|k| vld1q_f32(sums[i][k].as_ptr())));
+            let xp: [*const i8; N] = std::array::from_fn(|i| x.values.as_ptr().add((q + i) * groups * 16));
+            let wp: [*const u8; 4] = std::array::from_fn(|k| w[k].as_ptr());
+            let nibble = vdupq_n_u8(15);
+            for b in 0..self.blocks {
+                let mut p = [[vdupq_n_s32(0); 4]; N];
+                let v: [uint8x16_t; 4] = std::array::from_fn(|k| vld1q_u8(wp[k].add(b * Q4_BYTES + 4)));
+                for half in 0..2 {
+                    let v: [int8x16_t; 4] = std::array::from_fn(|k| {
+                        vreinterpretq_s8_u8(if half == 0 { vandq_u8(v[k], nibble) } else { vshrq_n_u8::<4>(v[k]) })
+                    });
+                    for t in 0..4 {
+                        let h = 8 * b + 4 * half + t;
+                        let a: [int8x16_t; N] = std::array::from_fn(|i| vld1q_s8(xp[i].add(16 * h)));
+                        for k in 0..4 {
+                            for i in 0..N {
+                                p[i][k] = match t {
+                                    0 => vdotq_laneq_s32::<0>(p[i][k], a[i], v[k]),
+                                    1 => vdotq_laneq_s32::<1>(p[i][k], a[i], v[k]),
+                                    2 => vdotq_laneq_s32::<2>(p[i][k], a[i], v[k]),
+                                    _ => vdotq_laneq_s32::<3>(p[i][k], a[i], v[k]),
+                                };
+                            }
+                        }
+                    }
+                }
+                for k in 0..4 {
+                    let block = &w[k][b * Q4_BYTES..b * Q4_BYTES + 4];
+                    let (scale, minimum) = (vdupq_n_f32(crate::weights::half_at(block, 0)), vdupq_n_f32(crate::weights::half_at(block, 2)));
+                    for i in 0..N {
+                        let s = ((q + i) * self.blocks + b) * 4;
+                        let (xs, sum) = (vld1q_f32(x.scale.as_ptr().add(s)), vld1q_f32(x.sum.as_ptr().add(s)));
+                        acc[i][k] = vaddq_f32(acc[i][k], vmulq_f32(vmulq_f32(xs, scale), vcvtq_f32_s32(p[i][k])));
+                        acc[i][k] = vaddq_f32(acc[i][k], vmulq_f32(minimum, sum));
+                    }
+                }
+            }
+            for i in 0..N {
+                for k in 0..4 {
+                    vst1q_f32(sums[i][k].as_mut_ptr(), acc[i][k]);
                 }
             }
         }
@@ -299,6 +365,48 @@ mod tests {
             let want = linear::linear_rows(&x, &w, Some(&bias), rows, inputs, outputs);
             for (a, b) in got.iter().zip(&want) {
                 assert!((a - b).abs() < 1e-4 * b.abs().max(1.0), "{rows} rows: {a} against {b}");
+            }
+        }
+    }
+    /// The SDOT tile gives the bits of the scalar one, which the relaxed SIMD build matches.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn dot_product_tile_gives_the_scalar_bits() {
+        if !std::arch::is_aarch64_feature_detected!("dotprod") {
+            return;
+        }
+        let (outputs, inputs, rows) = (9, 96, 11);
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut raw = Vec::new();
+        for _ in 0..outputs * inputs / BLOCK {
+            // Float16 scale and minimum of either sign, exponents 2^-9 to 2^0.
+            for _ in 0..2 {
+                let half = ((next() % 2) << 15) as u16 | ((6 + next() % 10) << 10) as u16 | (next() % 1024) as u16;
+                raw.extend_from_slice(&half.to_le_bytes());
+            }
+            raw.extend((0..16).map(|_| next() as u8));
+        }
+        let x: Vec<f32> = (0..rows * inputs).map(|_| (next() % 20001) as f32 / 1000.0 - 10.0).collect();
+        let m = Q4 { raw: &raw, inputs, outputs, blocks: inputs / BLOCK };
+        let rounded = Rounded::of(&x, rows, inputs);
+        for q in 0..rows.div_ceil(4) {
+            for g in 0..outputs.div_ceil(4) {
+                let start: [[[f32; 4]; 4]; QUADS] = std::array::from_fn(|i| std::array::from_fn(|k| std::array::from_fn(|l| (i + k + l) as f32 * 0.25)));
+                let n = (rows.div_ceil(4) - q).min(QUADS);
+                let (mut scalar, mut dot) = (start, start);
+                match n {
+                    3 => unsafe { m.tile_scalar::<3>(&rounded, q, g, &mut scalar); m.tile_dot::<3>(&rounded, q, g, &mut dot) },
+                    2 => unsafe { m.tile_scalar::<2>(&rounded, q, g, &mut scalar); m.tile_dot::<2>(&rounded, q, g, &mut dot) },
+                    _ => unsafe { m.tile_scalar::<1>(&rounded, q, g, &mut scalar); m.tile_dot::<1>(&rounded, q, g, &mut dot) },
+                }
+                let bits = |s: &[[[f32; 4]; 4]; QUADS]| s.iter().flatten().flatten().map(|v| v.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&scalar), bits(&dot), "quad {q}, outputs {g}");
             }
         }
     }

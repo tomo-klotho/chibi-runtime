@@ -5,6 +5,9 @@
 //! Every build adds the integers exactly and does the same float32 operations in the same order, without fused
 //! multiply-adds, so the native and the relaxed SIMD builds give the same bits. The SIMD build without relaxed SIMD has no
 //! instruction that pays for the rounding and multiplies in float32 as `linear::linear_rows` does.
+//!
+//! Modified by klotho.net (2026-12-21) from simulacra-inc/chibi-runtime 0.2.0: `tile_dot`, the SDOT tile on aarch64, and
+//! its test.
 use crate::linear;
 use crate::weights::{BLOCK, Weights};
 

@@ -1,12 +1,12 @@
 > [!NOTE]
 > **Unofficial fork** of [simulacra-inc/chibi-runtime](https://github.com/simulacra-inc/chibi-runtime), not affiliated
-> with or endorsed by simulacra-inc or Sakasegawa. Its branch `neon-dotprod` adds one change to 0.2.0: the integer Q4_1
+> with or endorsed by simulacra-inc or Sakasegawa. Its branch `neon-dotprod` adds one change to 0.6.0: the integer Q4_1
 > product of `crates/core/src/integer.rs` with SDOT on aarch64, for native builds such as
 > [chibi-tts-ios](https://github.com/tomo-klotho/chibi-tts-ios). The outputs keep the bits of the upstream build;
-> chibi-tts on an iPhone 14 went from 16x to 33x realtime. Phones without the dot product (the A12) keep the scalar
+> chibi-tts on an iPhone 14 went from 16x to 33x realtime (measured on 0.2.0). Phones without the dot product (the A12) keep the scalar
 > product. The browser build and the npm package are upstream's, unchanged; use them from upstream.
 >
-> simulacra-inc/chibi-runtime の非公式フォーク。`neon-dotprod` ブランチは 0.2.0 に、aarch64 の SDOT による整数の積を
+> simulacra-inc/chibi-runtime の非公式フォーク。`neon-dotprod` ブランチは 0.6.0 に、aarch64 の SDOT による整数の積を
 > 足しただけのもの（iOS など、ブラウザ以外のビルド向け）。出力は本家とビット単位で同じ。ブラウザ版と npm パッケージは本家をどうぞ。
 
 <p align="center"><img src="assets/banner.png" alt="chibi-runtime" width="768"></p>
